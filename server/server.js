@@ -1,11 +1,15 @@
 import "dotenv/config";
+import { randomUUID } from "node:crypto";
+import { createServer } from "node:http";
+import { Server } from "socket.io";
 import express from "express";
 import cors from "cors";
 import jwt from "jsonwebtoken";
 import { verifyToken } from "./middleware/auth.js";
 
 const app = express();
-app.use(cors({ origin: "http://localhost:5173", credentials: true }));
+const corsOptions = { origin: "http://localhost:5173", credentials: true };
+app.use(cors(corsOptions));
 app.use(express.json());
 
 // Demo users - log in as either to test chat in two windows.
@@ -31,30 +35,51 @@ app.post("/auth/login", (req, res) => {
 // A normal protected route (unchanged, uses the HTTP verifyToken).
 app.get("/api/me", verifyToken, (req, res) => res.json({ user: req.user }));
 
-/* =====================================================================
-   YOUR WORK (Tasks 1-2):
-   1. npm install socket.io
-   2. Wrap this Express app with an HTTP server and attach Socket.io:
-        import { createServer } from "http";
-        import { Server } from "socket.io";
-        const httpServer = createServer(app);
-        const io = new Server(httpServer, {
-          cors: { origin: "http://localhost:5173", credentials: true },
-        });
-   3. (Task: auth) io.use((socket, next) => { ... }) verify the JWT from
-      socket.handshake.auth.token, store the payload on socket.data.user.
-   4. (Task: rooms) io.on("connection", (socket) => {
-        socket.on("room:join", (roomId) => socket.join(roomId));
-        socket.on("chat:message", ({ roomId, text }) => {
-          io.to(roomId).emit("chat:message", { ...message... });
-        });
-      });
-   5. Replace app.listen below with httpServer.listen so Socket.io actually starts.
-   ===================================================================== */
+const httpServer = createServer(app);
+const io = new Server(httpServer, { cors: corsOptions });
+
+io.use((socket, next) => {
+  const token = socket.handshake.auth.token;
+  if (typeof token !== "string" || !token) {
+    return next(new Error("Authentication required"));
+  }
+
+  try {
+    socket.data.user = jwt.verify(token, process.env.JWT_SECRET, { algorithms: ["HS256"] });
+  } catch {
+    return next(new Error("Invalid or expired token"));
+  }
+  next();
+});
+
+function chatRoomId(id) {
+  return typeof id === "string" && id.trim() && id.length <= 100 ? `chat:${id}` : null;
+}
+
+io.on("connection", (socket) => {
+  socket.on("room:join", (id) => {
+    const roomId = chatRoomId(id);
+    if (roomId) socket.join(roomId);
+  });
+
+  socket.on("chat:message", (payload) => {
+    const roomId = chatRoomId(payload?.roomId);
+    const text = typeof payload?.text === "string" ? payload.text.trim() : "";
+    if (!roomId || !socket.rooms.has(roomId) || !text || text.length > 2000) return;
+
+    const message = {
+      id: randomUUID(),
+      text,
+      user: socket.data.user.name,
+      timestamp: new Date().toISOString(),
+    };
+    io.to(roomId).emit("chat:message", message);
+  });
+});
 
 const PORT = process.env.PORT ?? 3001;
-app.listen(PORT, () => {
+httpServer.listen(PORT, () => {
   console.log(`Server on http://localhost:${PORT}`);
   console.log("  POST /auth/login");
-  console.log("  Socket.io: NOT set up yet - that is your job.");
+  console.log("  Socket.io: ready");
 });
